@@ -1,32 +1,94 @@
-import warnings, os
-# os.environ["CUDA_VISIBLE_DEVICES"]="-1"    # 代表用cpu训练 不推荐！没意义！ 而且有些模块不能在cpu上跑
-# os.environ["CUDA_VISIBLE_DEVICES"]="0"     # 代表用第一张卡进行训练  0：第一张卡 1：第二张卡
-# 多卡训练参考<使用教程.md>下方常见错误和解决方案
-warnings.filterwarnings('ignore')
-from ultralytics import RTDETR
+"""Train SFE-Net or its controlled variants from local YOLO-format data."""
+import argparse
+from pathlib import Path
 
-# 深度学习炼丹必备必看必须知道的小技巧！https://www.bilibili.com/video/BV1q3SZYsExc/
-# 整合多个创新点的B站视频链接:
-# 1. [YOLOV8-不会把多个改进整合到一个yaml配置文件里面？那来看看这个吧！从简到难手把手带你整合三个yaml](https://www.bilibili.com/video/BV15H4y1Y7a2/)
-# 2. [细谈目标检测中的小目标检测头和大目标检测检测头，并教懂你怎么加微小目标、极大目标检测头！](https://www.bilibili.com/video/BV1jkDWYFEwx/)
-# 3. [不会看YOLO的模型yaml配置文件？那你还怎么整合多个配置文件！](https://www.bilibili.com/video/BV1oiBRYnEEw/)
-# 4. [不会把多个创新点整合到一个yaml配置文件里面？那来看看这个吧！手把手来你整合创新点！](https://www.bilibili.com/video/BV1DUBRYGE3b/)
-# 更多问题解答请看使用说明.md下方<常见疑问>
+import torch
+import yaml
 
-# 现版本中保存模型会比之前的大一倍，原因是因为之前保存模型的格式是fp16，但是fp16可能会导致部分模型在训练中精度正常
-# 但是在val.py的时候精度为0，所以统一改成fp32，原则上没影响，只是存储的位数变多了。
+from profile_table5_complexity import CFG_DIR, build_variants, load_yaml
+from sfe_variants import S6, construct, verify
+from ultralytics.models.rtdetr.train import RTDETRTrainer
+from ultralytics.nn.tasks import RTDETRDetectionModel
+from ultralytics.utils.torch_utils import init_seeds
 
-if __name__ == '__main__':
-    model = RTDETR('ultralytics/cfg/models/rt-detr/rtdetr-r18.yaml')
-    # model.load('') # loading pretrain weights
-    model.train(data='/root/dataset/dataset_visdrone/data.yaml',
-                cache=False,
-                imgsz=640,
-                epochs=300,
-                batch=4, # batchsize 不建议乱动，一般来说4的效果都是最好的，越大的batch效果会很差(经验之谈)
-                workers=4, # Windows下出现莫名其妙卡主的情况可以尝试把workers设置为0
-                # device='0,1', # 指定显卡和多卡训练参考<使用教程.md>下方常见错误和解决方案
-                # resume='', # last.pt path
-                project='runs/train',
-                name='exp',
-                )
+FULL = "rtdetr-C2f-RCB-SOEP-repc3.yaml"
+CLASSES = {
+    "visdrone": "pedestrian people bicycle car van truck tricycle awning-tricycle bus motor",
+    "aitod": "airplane bridge storage-tank ship swimming-pool vehicle person wind-mill",
+    "codrone": "car truck traffic-sign people motor bicycle traffic-light tricycle bridge bus boat ship",
+}
+T5 = ("baseline", "rxfa", "csp", "gc", "rxfa-csp", "rxfa-gc", "csp-gc", "full")
+CONTROLS = {"s5-a": "no_fft", "s5-b": "plain_fft", "s5-c": "matched", "s5-d": "radial",
+            **{"s6-" + k.lower(): v for k, v in S6.items()}}
+RELATIONS = {"rs-ra": "none", "iou": "iou", "giou": "giou", "gwd": "gwd", "kld": "kld"}
+
+
+def build_model(variant, nc):
+    if variant in CONTROLS:
+        if nc != 10:
+            raise ValueError("S5/S6 controls require VisDrone (10 classes)")
+        name = CONTROLS[variant]
+        model = construct(name)
+        verify(model, name)
+    else:
+        if variant == "full" or variant in RELATIONS:
+            config = load_yaml(FULL)
+            if variant in RELATIONS:
+                config["head"][-1][3][-1] = RELATIONS[variant]
+        else:
+            config = build_variants()[T5.index(variant)][-1]
+        model = RTDETRDetectionModel(config, nc=nc, verbose=False)
+    model.sfe_variant = variant
+    return model
+
+
+def data_yaml(root, dataset, path, split="val"):
+    root = root.expanduser().resolve()
+    for part in {"train", "val", split}:
+        for folder in ("images", "labels"):
+            directory = root / folder / part
+            if not directory.is_dir():
+                raise FileNotFoundError(directory)
+    params = dict(path=str(root), train="images/train", val="images/val",
+                  test="images/test", names=CLASSES[dataset].split())
+    path.write_text(yaml.safe_dump(params, sort_keys=False), encoding="utf-8")
+    return str(path)
+
+
+def train(args):
+    dest = args.output.resolve()
+    dest.mkdir(parents=True, exist_ok=False)
+    data = data_yaml(args.root, args.dataset, dest / "dataset.yaml")
+    options = dict(model=str(CFG_DIR / FULL), data=data, project=str(dest), name="fit",
+                   device=args.device, workers=args.workers, imgsz=args.imgsz, batch=args.batch,
+                   epochs=args.epochs, seed=args.seed, deterministic=True, pretrained=False,
+                   amp=False, cache=False, optimizer="AdamW", lr0=1e-4, lrf=0.7, cos_lr=False,
+                   weight_decay=1e-4, momentum=0.9, nbs=4, warmup_epochs=args.warmup_steps,
+                   warmup_bias_lr=0.1, warmup_momentum=0.8, patience=0, save=True, plots=False,
+                   mosaic=0.5, mixup=0.5, close_mosaic=30 if args.epochs > 30 else 0,
+                   hsv_h=0.015, hsv_s=0.7, hsv_v=0.4, translate=0.1, scale=0.5, fliplr=0.5,
+                   copy_paste=0.0, val=True, split="val")
+    trainer = RTDETRTrainer(overrides=options.copy())
+    init_seeds(args.seed, deterministic=True)
+    trainer.model = build_model(args.variant, trainer.data["nc"])
+    protocol = dict(variant=args.variant, dataset=args.dataset, options=options,
+                    architecture=trainer.model.yaml, torch=str(torch.__version__))
+    (dest / "protocol.yaml").write_text(yaml.safe_dump(protocol), encoding="utf-8")
+    trainer.train()
+    print("Selected checkpoint:", trainer.best)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--dataset", choices=CLASSES, default="visdrone")
+    parser.add_argument("--variant", choices=[*T5, *CONTROLS, *RELATIONS], default="full")
+    parser.add_argument("--output", type=Path, required=True, help="New directory for this run")
+    parser.add_argument("--device", default="0", help="One GPU index or cpu")
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--batch", type=int, default=4)
+    parser.add_argument("--imgsz", type=int, default=640)
+    parser.add_argument("--epochs", type=int, default=300)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--warmup-steps", type=int, default=2000)
+    train(parser.parse_args())

@@ -13206,12 +13206,7 @@ class OmniKernel(nn.Module):
 #         return self.act(self.bn(self.conv(x)))
      
 class CSPOmniKernel(nn.Module):
-    # def __init__(self, dim, alpha=0.25, beta=0.25):
-    # def __init__(self, dim, alpha=0.25, beta=0):  #25
-    # def __init__(self, dim, alpha=0.5, beta=0.5):  #27
-    def __init__(self, dim, alpha=0, beta=0.25):   #28
-    # def __init__(self, dim, alpha=0.25, beta=0.75):
-    # def __init__(self, dim, alpha=0.75, beta=0.25):
+    def __init__(self, dim, alpha=0.25, beta=0):
         super().__init__()
         self.alpha = alpha
         self.beta = beta

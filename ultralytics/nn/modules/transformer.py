@@ -12,7 +12,8 @@ from .conv import Conv
 from .utils import _get_clones, inverse_sigmoid, multi_scale_deformable_attn_pytorch
 
 __all__ = ('TransformerEncoderLayer', 'TransformerLayer', 'TransformerBlock', 'MLPBlock', 'LayerNorm2d', 'AIFI',
-           'DeformableTransformerDecoder', 'DeformableTransformerDecoderLayer', 'MSDeformAttn', 'MLP')
+           'DeformableTransformerDecoder', 'DeformableGaussianTransformerDecoder',
+           'DeformableTransformerDecoderLayer', 'GaussianCombinedPositionRelationEmbedding', 'MSDeformAttn', 'MLP')
 
 
 class TransformerEncoderLayer(nn.Module):
@@ -402,6 +403,184 @@ class DeformableTransformerDecoder(nn.Module):
                 dec_bboxes.append(refined_bbox)
                 break
 
+            last_refined_bbox = refined_bbox
+            refer_bbox = refined_bbox.detach() if self.training else refined_bbox
+
+        return torch.stack(dec_bboxes), torch.stack(dec_cls)
+
+
+def _position_relation(src_boxes, tgt_boxes, relation_metric='gcd', eps=1e-6):
+    """Encode RS, RA, and one optional pairwise box-relation scalar.
+
+    Args:
+        src_boxes (Tensor): Source boxes in normalized ``(cx, cy, w, h)`` format, shaped ``[B, N, 4]``.
+        tgt_boxes (Tensor): Target boxes in normalized ``(cx, cy, w, h)`` format, shaped ``[B, M, 4]``.
+        relation_metric (str): Fifth relation entry: ``none``, ``iou``, ``giou``, ``gwd``, ``kld``, or ``gcd``.
+        eps (float): Numerical stability constant.
+
+    Returns:
+        Tensor: Six features ``[RS_x, RS_y, RS_w, RS_h, relation, RA]`` shaped ``[B, N, M, 6]``.
+    """
+    if src_boxes.shape[-1] != 4 or tgt_boxes.shape[-1] != 4:
+        raise ValueError('The relation decoder expects boxes in (cx, cy, w, h) format.')
+
+    relation_metric = relation_metric.lower()
+    supported_metrics = {'none', 'iou', 'giou', 'gwd', 'kld', 'gcd'}
+    if relation_metric not in supported_metrics:
+        raise ValueError(f'Unsupported relation metric {relation_metric!r}; expected one of {sorted(supported_metrics)}.')
+
+    # Compute the distance in FP32 under mixed precision. Inverse squared widths of tiny boxes can otherwise overflow.
+    output_dtype = src_boxes.dtype
+    compute_dtype = torch.float32 if output_dtype in (torch.float16, torch.bfloat16) else output_dtype
+    src_boxes = src_boxes.to(compute_dtype)
+    tgt_boxes = tgt_boxes.to(compute_dtype)
+
+    src_xy, src_wh = src_boxes.split((2, 2), dim=-1)
+    tgt_xy, tgt_wh = tgt_boxes.split((2, 2), dim=-1)
+    delta_xy = src_xy.unsqueeze(-2) - tgt_xy.unsqueeze(-3)
+    src_wh = src_wh.unsqueeze(-2).clamp_min(eps)
+    tgt_wh = tgt_wh.unsqueeze(-3).clamp_min(eps)
+    delta_wh = src_wh - tgt_wh
+
+    if relation_metric == 'none':
+        relation_scalar = delta_xy.new_zeros(delta_xy.shape[:-1])
+    elif relation_metric in {'iou', 'giou'}:
+        src_half_wh = src_wh / 2.0
+        tgt_half_wh = tgt_wh / 2.0
+        src_xyxy = torch.cat((src_xy.unsqueeze(-2) - src_half_wh, src_xy.unsqueeze(-2) + src_half_wh), dim=-1)
+        tgt_xyxy = torch.cat((tgt_xy.unsqueeze(-3) - tgt_half_wh, tgt_xy.unsqueeze(-3) + tgt_half_wh), dim=-1)
+        inter_lt = torch.maximum(src_xyxy[..., :2], tgt_xyxy[..., :2])
+        inter_rb = torch.minimum(src_xyxy[..., 2:], tgt_xyxy[..., 2:])
+        inter_area = (inter_rb - inter_lt).clamp_min(0.0).prod(-1)
+        src_area = src_wh.prod(-1)
+        tgt_area = tgt_wh.prod(-1)
+        union_area = (src_area + tgt_area - inter_area).clamp_min(eps)
+        iou = (inter_area / union_area).clamp(0.0, 1.0)
+        if relation_metric == 'iou':
+            relation_scalar = iou
+        else:
+            enclosing_lt = torch.minimum(src_xyxy[..., :2], tgt_xyxy[..., :2])
+            enclosing_rb = torch.maximum(src_xyxy[..., 2:], tgt_xyxy[..., 2:])
+            enclosing_area = (enclosing_rb - enclosing_lt).clamp_min(0.0).prod(-1).clamp_min(eps)
+            giou = iou - (enclosing_area - union_area) / enclosing_area
+            relation_scalar = (giou + 1.0) / 2.0
+    elif relation_metric == 'gwd':
+        # For axis-aligned Gaussian boxes, W_2^2 reduces to center distance plus squared standard-deviation distance.
+        gwd_squared = delta_xy.square().sum(-1) + (delta_wh / 2.0).square().sum(-1)
+        relation_scalar = 1.0 / (1.0 + torch.sqrt(gwd_squared.clamp_min(0.0) + eps))
+    elif relation_metric == 'kld':
+        # Symmetrized KLD avoids choosing either box as a privileged reference distribution.
+        minimum_variance = eps * eps / 4.0
+        src_var = (src_wh / 2.0).square().clamp_min(minimum_variance)
+        tgt_var = (tgt_wh / 2.0).square().clamp_min(minimum_variance)
+        kl_src_tgt = 0.5 * (
+            src_var / tgt_var + delta_xy.square() / tgt_var - 1.0 + torch.log(tgt_var / src_var)
+        ).sum(-1)
+        kl_tgt_src = 0.5 * (
+            tgt_var / src_var + delta_xy.square() / src_var - 1.0 + torch.log(src_var / tgt_var)
+        ).sum(-1)
+        symmetric_kld = 0.5 * (kl_src_tgt + kl_tgt_src)
+        relation_scalar = 1.0 / (1.0 + torch.sqrt(symmetric_kld.clamp_min(0.0) + eps))
+    else:
+        # Symmetric GCD from Eq. (20): position and scale discrepancies are normalized by both boxes.
+        src_distance = (delta_xy / src_wh).square().sum(-1)
+        src_shape = (delta_wh / (2.0 * src_wh)).square().sum(-1)
+        tgt_distance = (delta_xy / tgt_wh).square().sum(-1)
+        tgt_shape = (delta_wh / (2.0 * tgt_wh)).square().sum(-1)
+        distance = 0.5 * (src_distance + src_shape + tgt_distance + tgt_shape)
+        relation_scalar = torch.exp(-torch.sqrt(distance.clamp_min(0.0) + eps))
+
+    relative_xy = torch.log1p(delta_xy.abs() / src_wh)
+    relative_wh = torch.log(src_wh / tgt_wh)
+    angle = torch.atan2(-delta_xy[..., 1], -delta_xy[..., 0]) / math.pi
+    relation = torch.cat((relative_xy, relative_wh, relation_scalar.unsqueeze(-1), angle.unsqueeze(-1)), dim=-1)
+    return relation.to(output_dtype)
+
+
+def _gaussian_combined_relation(src_boxes, tgt_boxes, eps=1e-6):
+    """Backward-compatible GCD relation helper."""
+    return _position_relation(src_boxes, tgt_boxes, relation_metric='gcd', eps=eps)
+
+
+class GaussianCombinedPositionRelationEmbedding(nn.Module):
+    """Map pairwise Gaussian box relations to one additive attention bias per head."""
+
+    def __init__(self, num_heads, hidden_dim=24, relation_metric='gcd'):
+        super().__init__()
+        self.relation_metric = relation_metric.lower()
+        self.proj = nn.Sequential(nn.Linear(6, hidden_dim), nn.GELU(), nn.Linear(hidden_dim, num_heads))
+
+    def forward(self, src_boxes, tgt_boxes=None):
+        """Return a position bias with shape ``[B, num_heads, N, M]``."""
+        tgt_boxes = src_boxes if tgt_boxes is None else tgt_boxes
+        relation = _position_relation(src_boxes, tgt_boxes, self.relation_metric)
+        return self.proj(relation).permute(0, 3, 1, 2).contiguous()
+
+
+class DeformableGaussianTransformerDecoder(DeformableTransformerDecoder):
+    """RT-DETR decoder with cross-layer Gaussian Combined position-relation priors."""
+
+    def __init__(self, hidden_dim, decoder_layer, num_layers, eval_idx=-1, relation_metric='gcd'):
+        super().__init__(hidden_dim, decoder_layer, num_layers, eval_idx)
+        self.num_heads = decoder_layer.self_attn.num_heads
+        self.relation_metric = relation_metric.lower()
+        self.position_relation_embedding = GaussianCombinedPositionRelationEmbedding(
+            self.num_heads, relation_metric=self.relation_metric)
+
+    @staticmethod
+    def _merge_attention_masks(position_bias, attn_mask):
+        """Combine the learned float bias with RT-DETR's denoising attention mask."""
+        if position_bias is None:
+            return attn_mask
+        position_bias = position_bias.flatten(0, 1)
+        if attn_mask is None:
+            return position_bias
+        attn_mask = attn_mask.to(position_bias.device)
+        if attn_mask.dtype == torch.bool:
+            return position_bias.masked_fill(attn_mask, float('-inf'))
+        return position_bias + attn_mask.to(position_bias.dtype)
+
+    def forward(
+            self,
+            embed,
+            refer_bbox,
+            feats,
+            shapes,
+            bbox_head,
+            score_head,
+            pos_mlp,
+            attn_mask=None,
+            padding_mask=None):
+        """Refine queries while injecting GCD relations into the next decoder layer's self-attention."""
+        output = embed
+        dec_bboxes = []
+        dec_cls = []
+        last_refined_bbox = None
+        previous_output_bbox = None
+        position_bias = None
+        refer_bbox = refer_bbox.sigmoid()
+
+        for i, layer in enumerate(self.layers):
+            layer_attn_mask = self._merge_attention_masks(position_bias, attn_mask)
+            output = layer(output, refer_bbox, feats, shapes, padding_mask, layer_attn_mask, pos_mlp(refer_bbox))
+
+            bbox = bbox_head[i](output)
+            refined_bbox = torch.sigmoid(bbox + inverse_sigmoid(refer_bbox))
+            output_bbox = refined_bbox if i == 0 else torch.sigmoid(bbox + inverse_sigmoid(last_refined_bbox))
+
+            if self.training:
+                dec_cls.append(score_head[i](output))
+                dec_bboxes.append(output_bbox)
+            elif i == self.eval_idx:
+                dec_cls.append(score_head[i](output))
+                dec_bboxes.append(refined_bbox)
+                break
+
+            if i < self.num_layers - 1:
+                source_bbox = refer_bbox if previous_output_bbox is None else previous_output_bbox
+                position_bias = self.position_relation_embedding(source_bbox, output_bbox)
+
+            previous_output_bbox = output_bbox
             last_refined_bbox = refined_bbox
             refer_bbox = refined_bbox.detach() if self.training else refined_bbox
 

@@ -11,10 +11,11 @@ from ultralytics.utils.tal import TORCH_1_10, dist2bbox, make_anchors
 
 from .block import DFL, Proto
 from .conv import Conv
-from .transformer import MLP, DeformableTransformerDecoder, DeformableTransformerDecoderLayer
+from .transformer import (MLP, DeformableGaussianTransformerDecoder, DeformableTransformerDecoder,
+                          DeformableTransformerDecoderLayer)
 from .utils import bias_init_with_prob, linear_init_
 
-__all__ = 'Detect', 'Segment', 'Pose', 'Classify', 'RTDETRDecoder'
+__all__ = 'Detect', 'Segment', 'Pose', 'Classify', 'RTDETRDecoder', 'GCDecoder'
 
 
 class Detect(nn.Module):
@@ -394,3 +395,32 @@ class RTDETRDecoder(nn.Module):
         xavier_uniform_(self.query_pos_head.layers[1].weight)
         for layer in self.input_proj:
             xavier_uniform_(layer[0].weight)
+
+
+class GCDecoder(RTDETRDecoder):
+    """RT-DETR head using Gaussian Combined position relations between consecutive decoder layers."""
+
+    def __init__(
+            self,
+            nc=80,
+            ch=(512, 1024, 2048),
+            hd=256,
+            nq=300,
+            ndp=4,
+            nh=8,
+            ndl=6,
+            relation_metric='gcd',
+            d_ffn=1024,
+            eval_idx=-1,
+            dropout=0.,
+            act=nn.ReLU(),
+            nd=100,
+            label_noise_ratio=0.5,
+            box_noise_scale=1.0,
+            learnt_init_query=False):
+        """Initialize a relation decoder; ``relation_metric`` selects the fifth relation-vector entry."""
+        super().__init__(nc, ch, hd, nq, ndp, nh, ndl, d_ffn, eval_idx, dropout, act, nd, label_noise_ratio,
+                         box_noise_scale, learnt_init_query)
+        decoder_layer = DeformableTransformerDecoderLayer(hd, nh, d_ffn, dropout, act, self.nl, ndp)
+        self.decoder = DeformableGaussianTransformerDecoder(
+            hd, decoder_layer, ndl, eval_idx, relation_metric=relation_metric)

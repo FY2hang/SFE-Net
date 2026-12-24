@@ -1,20 +1,27 @@
-import warnings
-warnings.filterwarnings('ignore')
+"""Run SFE-Net on an image, a folder or a video."""
+import argparse
+from pathlib import Path
+
 from ultralytics import RTDETR
 
-# 预测框粗细和颜色修改问题可看<使用说明.md>下方的<YOLOV8源码常见疑问解答小课堂>第六点
 
-if __name__ == '__main__':
-    model = RTDETR('runs/train/exp/weights/best.pt') # select your model.pt path
-    model.predict(source='dataset/images/test',
-                  conf=0.25,
-                  project='runs/detect',
-                  name='exp',
-                  save=True,
-                  # visualize=True # visualize model features maps
-                  # line_width=2, # line width of the bounding boxes
-                  # show_conf=False, # do not show prediction confidence
-                  # show_labels=False, # do not show prediction labels
-                  # save_txt=True, # save results as .txt file
-                  # save_crop=True, # save cropped images with results
-                  )
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--weights", type=Path, required=True)
+    p.add_argument("--source", type=Path, required=True)
+    p.add_argument("--device", default="0")
+    p.add_argument("--imgsz", type=int, default=640)
+    p.add_argument("--conf", type=float, default=0.25)
+    p.add_argument("--output", type=Path, required=True)
+    args = p.parse_args()
+    out = args.output.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    model = RTDETR(str(args.weights.resolve(strict=True)))
+    for _ in model.predict(source=str(args.source.resolve(strict=True)), device=args.device,
+                           imgsz=args.imgsz, conf=args.conf, save=True, save_txt=True,
+                           save_conf=True, project=str(out), name="predictions", stream=True):
+        pass
+
+
+if __name__ == "__main__":
+    main()
