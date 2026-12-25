@@ -492,7 +492,13 @@ def _position_relation(src_boxes, tgt_boxes, relation_metric='gcd', eps=1e-6):
 
     relative_xy = torch.log1p(delta_xy.abs() / src_wh)
     relative_wh = torch.log(src_wh / tgt_wh)
-    angle = torch.atan2(-delta_xy[..., 1], -delta_xy[..., 0]) / math.pi
+    # At coincident centers, keep the signed-zero atan2 forward value but
+    # give this undefined direction zero gradient, including on torch 2.2.
+    dx, dy = (-delta_xy).unbind(-1)
+    same = (dx == 0) & (dy == 0)
+    dx = torch.where(same, torch.copysign(torch.ones_like(dx), dx.detach()), dx)
+    dy = torch.where(same, dy.detach(), dy)
+    angle = torch.atan2(dy, dx) / math.pi
     relation = torch.cat((relative_xy, relative_wh, relation_scalar.unsqueeze(-1), angle.unsqueeze(-1)), dim=-1)
     return relation.to(output_dtype)
 
